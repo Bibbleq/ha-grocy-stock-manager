@@ -7,7 +7,7 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from difflib import SequenceMatcher
@@ -119,6 +119,71 @@ def _summary(payload: Mapping[str, Any]) -> tuple[int, str] | None:
     if product_id < 1 or not isinstance(name, str) or not name.strip() or not is_active:
         return None
     return product_id, name.strip()
+
+
+def _parent_id(payload: Mapping[str, Any]) -> int | None:
+    """Return the Grocy parent product id, ignoring an unusable link."""
+    value = payload.get("parent_product_id")
+    if value in (None, ""):
+        return None
+    try:
+        parent_id = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parent_id if parent_id > 0 else None
+
+
+def _no_own_stock(payload: Mapping[str, Any]) -> bool:
+    """Return whether Grocy's "Disable own stock" option is set."""
+    try:
+        return int(payload.get("no_own_stock") or 0) != 0
+    except (TypeError, ValueError):
+        return False
+
+
+def sub_products_by_parent(
+    products: Sequence[Mapping[str, Any]],
+) -> dict[int, tuple[int, ...]]:
+    """Map each active parent product to its active sub-products."""
+    active_ids = {
+        parsed[0] for item in products if (parsed := _summary(item)) is not None
+    }
+    children: defaultdict[int, list[int]] = defaultdict(list)
+    for item in products:
+        parsed = _summary(item)
+        parent_id = _parent_id(item)
+        if (
+            parsed is None
+            or parent_id is None
+            or parent_id == parsed[0]
+            or parent_id not in active_ids
+        ):
+            continue
+        children[parent_id].append(parsed[0])
+    return {
+        parent_id: tuple(sorted(product_ids))
+        for parent_id, product_ids in sorted(children.items())
+    }
+
+
+def _family_parent(
+    matched_ids: Collection[int],
+    sub_products: Mapping[int, tuple[int, ...]],
+) -> int | None:
+    """Return the parent when a match names one product family and nothing else."""
+    for parent_id in sorted(matched_ids):
+        members = sub_products.get(parent_id)
+        if members and all(
+            product_id == parent_id or product_id in members
+            for product_id in matched_ids
+        ):
+            return parent_id
+    return None
+
+
+def _own_stock(lookup: ProductLookupResult) -> Decimal:
+    """Return the stock held by the product itself, never by its sub-products."""
+    return sum((item.amount for item in lookup.stock_locations), Decimal(0))
 
 
 def parse_alias_value(value: object) -> tuple[str, ...]:
@@ -335,6 +400,7 @@ class VoiceProductCandidate:
             "product_name": product.name,
             "score": round(self.score, 3),
             "match_type": self.match_type,
+            "parent_product_id": product.parent_product_id,
             "quantity_unit": product.quantity_unit.as_dict(),
             "stock_total": float(product.stock_total),
             "stock_locations": [
@@ -349,6 +415,37 @@ class VoiceProductCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class VoiceProductFamily:
+    """A Grocy parent product and its sub-products with their own stock."""
+
+    parent: ProductLookupResult
+    members: tuple[ProductLookupResult, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        parent_stock = _own_stock(self.parent)
+        return {
+            "parent_product_id": self.parent.product.id,
+            "parent_product_name": self.parent.product.name,
+            "parent_stock_total": float(parent_stock),
+            "stock_total": float(
+                sum((_own_stock(member) for member in self.members), parent_stock)
+            ),
+            "members": [
+                {
+                    "product_id": member.product.id,
+                    "product_name": member.product.name,
+                    "quantity_unit": member.product.quantity_unit.as_dict(),
+                    "stock_total": float(_own_stock(member)),
+                    "stock_locations": [
+                        location.as_dict() for location in member.stock_locations
+                    ],
+                }
+                for member in self.members
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class VoiceResolution:
     """A fail-closed product phrase resolution result."""
 
@@ -357,6 +454,7 @@ class VoiceResolution:
     normalised_phrase: str
     operation: VoiceOperation
     candidates: tuple[VoiceProductCandidate, ...]
+    family: VoiceProductFamily | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -367,6 +465,7 @@ class VoiceResolution:
             "normalised_phrase": self.normalised_phrase,
             "operation": self.operation,
             "candidates": [candidate.as_dict() for candidate in self.candidates],
+            "family": self.family.as_dict() if self.family is not None else None,
         }
 
 
@@ -405,6 +504,54 @@ class GrocyVoiceResolver:
             )
         )
 
+    async def _async_resolve_family(
+        self,
+        parent_id: int,
+        sub_product_ids: Sequence[int],
+        *,
+        phrase: str,
+        normalised: str,
+        operation: VoiceOperation,
+        candidate_limit: int,
+        match_type: str,
+    ) -> VoiceResolution:
+        """Resolve a phrase that names a parent product to one concrete product.
+
+        Stock is only ever changed on the product that physically holds it, so a
+        family resolves authoritatively only when exactly one member can take
+        the transaction. Otherwise every eligible member is offered.
+        """
+        parent, *members = await asyncio.gather(
+            self._resolver.async_lookup_by_product_id(parent_id),
+            *(
+                self._resolver.async_lookup_by_product_id(product_id)
+                for product_id in sub_product_ids
+            ),
+        )
+        members.sort(key=lambda item: (item.product.name.casefold(), item.product.id))
+        family = VoiceProductFamily(parent, tuple(members))
+
+        eligible = list(members)
+        if not parent.product.no_own_stock:
+            eligible.append(parent)
+        if operation == "consume":
+            stocked = [item for item in (*members, parent) if _own_stock(item) > 0]
+            if stocked:
+                eligible = stocked
+
+        status: ResolutionStatus = "resolved" if len(eligible) == 1 else "ambiguous"
+        candidates = tuple(
+            VoiceProductCandidate(
+                item,
+                1.0,
+                match_type if item.product.id == parent_id else "sub_product",
+            )
+            for item in eligible[:candidate_limit]
+        )
+        return VoiceResolution(
+            status, phrase, normalised, operation, candidates, family
+        )
+
     async def async_resolve(
         self,
         phrase: str,
@@ -423,11 +570,23 @@ class GrocyVoiceResolver:
         ]
         if not products:
             return VoiceResolution("unknown", phrase, normalised, operation, ())
+        sub_products = sub_products_by_parent(products_payload)
 
         alias_ids = (await self._aliases.async_index(products_payload)).get(
             normalised, frozenset()
         )
         if alias_ids:
+            parent_id = _family_parent(alias_ids, sub_products)
+            if parent_id is not None:
+                return await self._async_resolve_family(
+                    parent_id,
+                    sub_products[parent_id],
+                    phrase=phrase,
+                    normalised=normalised,
+                    operation=operation,
+                    candidate_limit=candidate_limit,
+                    match_type="learned_alias",
+                )
             candidates = await self._async_candidates(
                 [
                     (product_id, 1.0, "learned_alias")
@@ -446,6 +605,19 @@ class GrocyVoiceResolver:
             in {normalise_product_phrase(item[1]), _base_name(item[1])}
         ]
         if exact:
+            parent_id = _family_parent(
+                [product_id for product_id, _name in exact], sub_products
+            )
+            if parent_id is not None:
+                return await self._async_resolve_family(
+                    parent_id,
+                    sub_products[parent_id],
+                    phrase=phrase,
+                    normalised=normalised,
+                    operation=operation,
+                    candidate_limit=candidate_limit,
+                    match_type="canonical_exact",
+                )
             candidates = await self._async_candidates(
                 [
                     (
@@ -459,10 +631,20 @@ class GrocyVoiceResolver:
             status = "resolved" if len(exact) == 1 else "ambiguous"
             return VoiceResolution(status, phrase, normalised, operation, candidates)
 
+        # A parent with "Disable own stock" set is a heading, not a stock holder,
+        # so a similar name must never offer it as a transaction target.
+        headings = {
+            parsed[0]
+            for item in products_payload
+            if (parsed := _summary(item)) is not None
+            and parsed[0] in sub_products
+            and _no_own_stock(item)
+        }
         ranked = sorted(
             (
                 (_candidate_score(normalised, name), product_id, name)
                 for product_id, name in products
+                if product_id not in headings
             ),
             key=lambda item: (-item[0], item[2].casefold(), item[1]),
         )

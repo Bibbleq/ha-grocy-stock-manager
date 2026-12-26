@@ -63,6 +63,14 @@ def _optional_number(value: Any, field: str) -> Decimal | None:
     return _number(value, field)
 
 
+def _flag(value: Any, field: str) -> bool:
+    """Read a Grocy 0/1 column, treating an absent value as off."""
+    if isinstance(value, bool):
+        return value
+    number = _optional_integer(value, field)
+    return number is not None and number != 0
+
+
 def _response_number(value: Decimal | None) -> float | None:
     """Convert an exact internal quantity at the Home Assistant boundary."""
     return float(value) if value is not None else None
@@ -221,6 +229,8 @@ class ProductDetails:
     stock_total: Decimal
     default_location: Location | None
     default_consume_location_id: int | None
+    parent_product_id: int | None = None
+    no_own_stock: bool = False
 
     @classmethod
     def from_payload(cls, payload: Any) -> ProductDetails:
@@ -248,6 +258,10 @@ class ProductDetails:
                 product.get("default_consume_location_id"),
                 "product.default_consume_location_id",
             ),
+            parent_product_id=_optional_integer(
+                product.get("parent_product_id"), "product.parent_product_id"
+            ),
+            no_own_stock=_flag(product.get("no_own_stock"), "product.no_own_stock"),
         )
 
 
@@ -288,6 +302,7 @@ class ProductLookupResult:
             "default_consume_location_id": (
                 self.product.default_consume_location_id
             ),
+            "parent_product_id": self.product.parent_product_id,
         }
 
 

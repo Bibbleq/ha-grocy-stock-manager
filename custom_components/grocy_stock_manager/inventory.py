@@ -10,7 +10,11 @@ from typing import Any
 
 from .api import GrocyApiClient, GrocyInvalidResponseError, GrocyNotFoundError
 from .models import parse_stock_locations
-from .voice import normalise_product_phrase, parse_alias_value
+from .voice import (
+    normalise_product_phrase,
+    parse_alias_value,
+    sub_products_by_parent,
+)
 
 _MAX_CONCURRENT_REQUESTS = 8
 
@@ -28,6 +32,18 @@ def _string(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise GrocyInvalidResponseError(f"Grocy field {field!r} is not a string")
     return value.strip()
+
+
+def _parent_fields(
+    parent_product_id: int | None, parent_product_name: str | None
+) -> dict[str, Any]:
+    """Return the parent link only for sub-products, keeping attributes small."""
+    if parent_product_id is None:
+        return {}
+    return {
+        "parent_product_id": parent_product_id,
+        "parent_product_name": parent_product_name,
+    }
 
 
 def _response_number(value: Decimal) -> int | float:
@@ -65,6 +81,8 @@ class InventoryProduct:
     voice_aliases: tuple[str, ...]
     stock_total: Decimal
     locations: tuple[InventoryProductLocation, ...]
+    parent_product_id: int | None = None
+    parent_product_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a Home Assistant state-attribute-safe representation."""
@@ -83,6 +101,7 @@ class InventoryProduct:
             ),
             "stock_total": _response_number(self.stock_total),
             "locations": [location.as_dict() for location in self.locations],
+            **_parent_fields(self.parent_product_id, self.parent_product_name),
         }
 
 
@@ -96,6 +115,8 @@ class InventoryLocationProduct:
     barcodes: tuple[str, ...]
     voice_aliases: tuple[str, ...]
     amount: Decimal
+    parent_product_id: int | None = None
+    parent_product_name: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a Home Assistant state-attribute-safe representation."""
@@ -113,6 +134,7 @@ class InventoryLocationProduct:
                 )
             ),
             "amount": _response_number(self.amount),
+            **_parent_fields(self.parent_product_id, self.parent_product_name),
         }
 
 
@@ -196,6 +218,18 @@ class GrocyInventory:
             barcode = _string(item.get("barcode"), "product_barcodes[].barcode")
             barcodes_by_product.setdefault(product_id, []).append(barcode)
 
+        product_names = {
+            _integer(item.get("id"), "products[].id"): _string(
+                item.get("name"), "products[].name"
+            )
+            for item in raw_products
+        }
+        parent_by_product = {
+            product_id: parent_id
+            for parent_id, product_ids in sub_products_by_parent(raw_products).items()
+            for product_id in product_ids
+        }
+
         product_summaries = [
             (
                 _integer(item.get("id"), "products[].id"),
@@ -258,6 +292,10 @@ class GrocyInventory:
                     (location.amount for location in locations), Decimal("0")
                 ),
                 locations=locations,
+                parent_product_id=parent_by_product.get(product_id),
+                parent_product_name=product_names.get(
+                    parent_by_product.get(product_id)
+                ),
             )
 
         fetched_products = await asyncio.gather(
@@ -299,6 +337,8 @@ class GrocyInventory:
                         barcodes=product.barcodes,
                         voice_aliases=product.voice_aliases,
                         amount=location.amount,
+                        parent_product_id=product.parent_product_id,
+                        parent_product_name=product.parent_product_name,
                     )
                 )
 

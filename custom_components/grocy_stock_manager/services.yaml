@@ -300,7 +300,8 @@ resolve_product_phrase:
   description: >-
     Search current Grocy products and their voice aliases for a spoken phrase.
     Exact canonical or unique aliases resolve authoritatively. Similar names are
-    confirmation candidates only and never change stock.
+    confirmation candidates only and never change stock. A phrase naming a parent
+    product resolves to its sub-products and returns the family's stock.
   fields:
     product_phrase:
       name: Product phrase

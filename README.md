@@ -198,6 +198,75 @@ The supporting actions are `resolve_product_phrase`, `learn_product_alias`,
 `remove_product_alias`, and `list_product_aliases`. They are useful for tablet
 workflows and maintenance but do not bypass the verified stock writer.
 
+## Pack sizes and product families
+
+Some items are stored in more than one pack size, such as chicken breasts
+frozen in bags of two and singly. Grocy models this with a parent product and
+sub-products:
+
+1. Create the heading product, for example `Chicken breasts`, and tick
+   **Disable own stock** on it so it can never hold stock itself.
+2. Create one product per pack size, for example
+   `Chicken breasts (pack of 2)` and `Chicken breasts (single)`, and set
+   **Parent product** on each to the heading.
+3. Put voice aliases for the whole family on the heading. Put an alias on a
+   sub-product only when the phrase means that pack size alone.
+
+Stock always lives on the sub-products, one stock unit per bag. The integration
+never changes stock on a heading and never uses Grocy's sub-product
+substitution, so every journalled transaction names the product that
+physically changed.
+
+When a phrase is the exact name of a parent product, or a unique alias on it,
+`voice_transaction` and `resolve_product_phrase` treat the family as one thing:
+
+- **Consume:** if exactly one member is in stock, it resolves to that member
+  and proceeds. If several are in stock, the response is `ambiguous`, the
+  stocked members are the candidates, and
+  `confirm_voice_transaction` picks one. If none is in stock, every sub-product
+  is offered.
+- **Add:** every sub-product is a candidate. A family with a single
+  sub-product resolves directly.
+- A parent without **Disable own stock** is a stock holder in its own right, so
+  it stays a candidate alongside its sub-products.
+- A phrase that also matches a product outside the family is not treated as a
+  family, and stays `ambiguous` as before.
+- A similar-name (non-exact) match never offers a heading product.
+
+A family response carries a `family` object for stock questions such as "how
+many chicken breasts are in the freezer":
+
+```yaml
+family:
+  parent_product_id: 20
+  parent_product_name: Chicken breasts
+  parent_stock_total: 0.0
+  stock_total: 4.0
+  members:
+    - product_id: 21
+      product_name: Chicken breasts (pack of 2)
+      quantity_unit: {id: 1, name: Pack, name_plural: Packs}
+      stock_total: 3.0
+      stock_locations:
+        - {location_id: 12, location_name: Garage freezer, amount: 3.0}
+    - product_id: 22
+      product_name: Chicken breasts (single)
+      quantity_unit: {id: 1, name: Pack, name_plural: Packs}
+      stock_total: 1.0
+      stock_locations:
+        - {location_id: 12, location_name: Garage freezer, amount: 1.0}
+```
+
+`family` is `null` for every other match. `stock_total` counts stock units
+(bags here), not pieces. Each candidate, and the `lookup` response, also
+carries `parent_product_id`. Only direct parent links are followed; a
+sub-product of a sub-product is treated as an ordinary product. Offered
+candidates are still capped by `candidate_limit`, so raise it for a family with
+more than three pack sizes.
+
+`merge_products` does not check parent links. Re-point any sub-products in
+Grocy before merging a heading product away.
+
 ## Inventory sensor
 
 The integration creates an **Inventory** sensor whose state is the number of
@@ -205,7 +274,10 @@ distinct products currently in stock. Its `products` attribute contains each
 product's total and all stocked locations. Its `locations` attribute contains
 every configured Grocy location, including empty locations, with the products
 and quantities currently stored there. Both views also expose barcodes,
-`voice_aliases`, and a normalised `search_text` value for tablet search.
+`voice_aliases`, and a normalised `search_text` value for tablet search. A
+sub-product additionally carries `parent_product_id` and `parent_product_name`
+in both views, so a dashboard can group pack sizes under their heading. Other
+products do not gain those keys.
 
 The **Status** sensor is `ready` while no journalled mutation needs a physical
 check. It becomes `attention` when a write could not be verified. Its attributes
@@ -256,6 +328,15 @@ open a tablet popup, notify a phone or drive scanner feedback using variables
 such as `update_kind`, `result_message`, `feedback_outcome`, `feedback_message`,
 `device_key`, `product_name`, `transaction`, `queue_position` and
 `queue_count`. None of those UI choices are hard-coded into the blueprint.
+
+## Upgrading to 0.15
+
+Version 0.15 adds product families (see "Pack sizes and product families").
+Nothing changes for a catalogue with no parent products. Additions to existing
+responses are `parent_product_id` on `lookup` and on voice candidates, and a
+`family` key (normally `null`) on `resolve_product_phrase` and
+`voice_transaction` responses. `sub_product` is a new candidate `match_type`.
+`response_version` stays at 1 because nothing was removed or renamed.
 
 ## Upgrading to 0.14
 
