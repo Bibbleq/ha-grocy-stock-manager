@@ -56,7 +56,9 @@ blueprint:
           description: >-
             A response-returning script that accepts barcode and returns found,
             name and optional brand fields. It must not call the AI fallback;
-            this blueprint does that only when the deterministic lookup misses.
+            this blueprint does that when the deterministic lookup misses. A
+            result without a real product name (empty, "Unknown ...", or only
+            the barcode) counts as a miss even when found is true.
           selector:
             entity:
               filter:
@@ -516,9 +518,20 @@ sequence:
         response_variable: external
         continue_on_error: true
       - variables:
+          candidate_raw_name: >-
+            {{ external.get('name', '') | string | trim
+               if external is defined and external is mapping else '' }}
           candidate_found: >-
-            {{ external is defined and external is mapping and
-               external.get('found', false) }}
+            {% set raw = candidate_raw_name | string | trim %}
+            {% set low = raw | lower %}
+            {% set code = scanned_code | string %}
+            {{ true if (
+                 external is defined and external is mapping and
+                 external.get('found', false) and
+                 low not in ['', 'none', 'unknown'] and
+                 not low.startswith('unknown ') and
+                 not ((code | length) >= 6 and code in raw)
+               ) else false }}
           candidate_name: >-
             {% set n = external.get('name', '') | string | trim
                if external is defined and external is mapping else '' %}

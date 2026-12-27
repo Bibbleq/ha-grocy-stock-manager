@@ -110,7 +110,8 @@ confirm_product_transaction:
     Atomically preserve the scanner's original add or consume intent while a
     person identifies an unknown barcode. The product is created or mapped,
     then that exact captured stock action is verified and journalled. A retry
-    with the same request ID cannot change stock twice.
+    with the same request ID cannot change stock twice. A consume never creates
+    a product: an unknown name is refused before anything is written.
   fields:
     barcode:
       name: Barcode
@@ -594,6 +595,8 @@ confirm_product_identification:
     immutable add/consume intent, performs one idempotent verified stock
     transaction, completes the queue item before optional aliases are learned,
     and returns metadata failures as warnings rather than transaction failures.
+    A confirmation Grocy cannot accept is returned as a rejection with its
+    reason, and the job goes back to the queue.
   fields:
     job_id:
       name: Identification job ID

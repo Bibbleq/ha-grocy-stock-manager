@@ -12,6 +12,7 @@ from custom_components.grocy_stock_manager.api import (
 from custom_components.grocy_stock_manager.catalogue import (
     CatalogueBarcodeConflictError,
     CatalogueLocationNotFoundError,
+    CatalogueProductNotFoundError,
     CatalogueQuantityUnitNotFoundError,
     GrocyCatalogueManager,
 )
@@ -174,7 +175,7 @@ async def test_confirm_rejects_barcode_attached_to_different_product() -> None:
     resolver.async_lookup_by_barcode.return_value = _lookup(name="Different product")
     manager = GrocyCatalogueManager(client, resolver)
 
-    with pytest.raises(CatalogueBarcodeConflictError):
+    with pytest.raises(CatalogueBarcodeConflictError) as raised:
         await manager.async_confirm_product(
             barcode="04260066669009",
             product_name="Cat litter (Synthetic Grey)",
@@ -183,6 +184,10 @@ async def test_confirm_rejects_barcode_attached_to_different_product() -> None:
             quantity_unit_id=None,
             quantity_unit_name=None,
         )
+
+    assert raised.value.existing_product_name == "Different product"
+    assert raised.value.after_write is False
+    client.async_create_product_barcode.assert_not_awaited()
 
 
 async def test_confirm_recovers_lost_barcode_create_response() -> None:
@@ -314,3 +319,78 @@ async def test_confirm_quantity_unit_error_lists_available_names() -> None:
     assert raised.value.requested == "Box"
     assert raised.value.available_names == ("Each", "Pack")
     client.async_create_product.assert_not_awaited()
+
+
+async def test_confirm_without_create_refuses_unknown_name_before_any_write() -> None:
+    """A map-only confirmation never creates a product for an unknown name."""
+    client = AsyncMock()
+    resolver = AsyncMock()
+    resolver.async_lookup_by_barcode.side_effect = GrocyNotFoundError
+    client.async_get_product_by_name.side_effect = GrocyNotFoundError
+    manager = GrocyCatalogueManager(client, resolver)
+
+    with pytest.raises(CatalogueProductNotFoundError) as raised:
+        await manager.async_confirm_product(
+            barcode="4043790",
+            product_name=" Mystery item ",
+            location_id=None,
+            location_name="Garage Left 3",
+            quantity_unit_id=None,
+            quantity_unit_name=None,
+            allow_create=False,
+        )
+
+    assert raised.value.product_name == "Mystery item"
+    client.async_get_locations.assert_not_awaited()
+    client.async_create_product.assert_not_awaited()
+    client.async_create_product_barcode.assert_not_awaited()
+
+
+async def test_confirm_without_create_still_maps_an_existing_product() -> None:
+    """Map-only confirmation attaches a new barcode to a product Grocy knows."""
+    client = AsyncMock()
+    resolver = AsyncMock()
+    resolver.async_lookup_by_barcode.side_effect = [GrocyNotFoundError, _lookup()]
+    client.async_get_product_by_name.return_value = PRODUCT_DETAILS
+    client.async_create_product_barcode.return_value = 10
+    manager = GrocyCatalogueManager(client, resolver)
+
+    result = await manager.async_confirm_product(
+        barcode="04260066669009",
+        product_name="Cat litter (Synthetic Grey)",
+        location_id=None,
+        location_name="Garage Synthetic",
+        quantity_unit_id=None,
+        quantity_unit_name=None,
+        allow_create=False,
+    )
+
+    assert result["catalogue_action"] == "mapped"
+    client.async_create_product.assert_not_awaited()
+    client.async_create_product_barcode.assert_awaited_once()
+
+
+async def test_conflict_found_while_verifying_a_write_is_marked() -> None:
+    """A conflict seen after the barcode write is not a clean refusal."""
+    client = AsyncMock()
+    resolver = AsyncMock()
+    resolver.async_lookup_by_barcode.side_effect = [
+        GrocyNotFoundError,
+        _lookup(name="Different product"),
+    ]
+    client.async_get_product_by_name.return_value = PRODUCT_DETAILS
+    client.async_create_product_barcode.return_value = 10
+    manager = GrocyCatalogueManager(client, resolver)
+
+    with pytest.raises(CatalogueBarcodeConflictError) as raised:
+        await manager.async_confirm_product(
+            barcode="04260066669009",
+            product_name="Cat litter (Synthetic Grey)",
+            location_id=None,
+            location_name="Garage Synthetic",
+            quantity_unit_id=None,
+            quantity_unit_name=None,
+        )
+
+    assert raised.value.after_write is True
+    client.async_create_product_barcode.assert_awaited_once()

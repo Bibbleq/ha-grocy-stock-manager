@@ -42,6 +42,27 @@ class CatalogueQuantityUnitNotFoundError(CatalogueError):
 class CatalogueBarcodeConflictError(CatalogueError):
     """Raised when a barcode already belongs to a different product."""
 
+    def __init__(
+        self,
+        existing_product_name: str | None = None,
+        *,
+        amount_mismatch: bool = False,
+    ) -> None:
+        self.existing_product_name = existing_product_name
+        self.amount_mismatch = amount_mismatch
+        # True when the conflict was found while verifying a write, so the
+        # catalogue may no longer be as it was before the confirmation.
+        self.after_write = False
+        super().__init__(existing_product_name or "")
+
+
+class CatalogueProductNotFoundError(CatalogueError):
+    """Raised when a confirmation may map a barcode but not create a product."""
+
+    def __init__(self, product_name: str) -> None:
+        self.product_name = product_name
+        super().__init__(product_name)
+
 
 def _object_id(payload: Mapping[str, Any]) -> int | None:
     try:
@@ -117,7 +138,7 @@ class GrocyCatalogueManager:
         product_name: str,
     ) -> None:
         if lookup.product.name.casefold() != product_name.casefold():
-            raise CatalogueBarcodeConflictError
+            raise CatalogueBarcodeConflictError(lookup.product.name)
 
     @staticmethod
     def _assert_barcode_amount(
@@ -129,7 +150,9 @@ class GrocyCatalogueManager:
             lookup.matched_barcode is None
             or lookup.matched_barcode.amount != barcode_amount
         ):
-            raise CatalogueBarcodeConflictError
+            raise CatalogueBarcodeConflictError(
+                lookup.product.name, amount_mismatch=True
+            )
 
     @staticmethod
     def _response(
@@ -215,8 +238,13 @@ class GrocyCatalogueManager:
         quantity_unit_id: int | None,
         quantity_unit_name: str | None,
         barcode_amount: Decimal | None = None,
+        allow_create: bool = True,
     ) -> dict[str, Any]:
-        """Idempotently create/map a confirmed barcode and verify the result."""
+        """Idempotently create/map a confirmed barcode and verify the result.
+
+        With allow_create false the barcode may only be mapped to a product
+        that already exists; an unknown name is refused before any write.
+        """
         barcode = barcode.strip()
         product_name = product_name.strip()
 
@@ -237,6 +265,8 @@ class GrocyCatalogueManager:
                 details = await self._client.async_get_product_by_name(product_name)
                 product = ProductDetails.from_payload(details)
             except GrocyNotFoundError:
+                if not allow_create:
+                    raise CatalogueProductNotFoundError(product_name) from None
                 resolved_location = await self._async_resolve_location(
                     location_id,
                     location_name,
@@ -273,41 +303,59 @@ class GrocyCatalogueManager:
                     product_created = True
 
             try:
-                await self._client.async_create_product_barcode(
-                    product.id,
-                    barcode,
-                    quantity_unit_id=product.quantity_unit.id,
-                    amount=barcode_amount or Decimal("1"),
-                )
-            except GrocyMutationOutcomeUnknownError:
-                # Verification converts a lost response into a known success only
-                # when the barcode now resolves to the intended exact product.
-                recovered = await self._async_existing_barcode(barcode, product_name)
-                if recovered is None:
-                    raise
-                self._assert_barcode_amount(
-                    recovered, barcode_amount or Decimal("1")
-                )
-                return self._response(
-                    recovered,
-                    action="created" if product_created else "mapped",
+                return await self._async_attach_barcode(
+                    product,
+                    barcode=barcode,
+                    product_name=product_name,
+                    barcode_amount=barcode_amount or Decimal("1"),
                     product_created=product_created,
-                    barcode_created=True,
                 )
+            except CatalogueBarcodeConflictError as err:
+                err.after_write = True
+                raise
 
-            try:
-                verified = await self._resolver.async_lookup_by_barcode(barcode)
-            except GrocyNotFoundError as err:
-                raise GrocyMutationOutcomeUnknownError from err
-            if verified.product.id != product.id:
-                raise CatalogueBarcodeConflictError
-            self._assert_same_product(verified, product_name)
-            self._assert_barcode_amount(
-                verified, barcode_amount or Decimal("1")
+    async def _async_attach_barcode(
+        self,
+        product: ProductDetails,
+        *,
+        barcode: str,
+        product_name: str,
+        barcode_amount: Decimal,
+        product_created: bool,
+    ) -> dict[str, Any]:
+        """Write the barcode and verify it resolves to the intended product."""
+        try:
+            await self._client.async_create_product_barcode(
+                product.id,
+                barcode,
+                quantity_unit_id=product.quantity_unit.id,
+                amount=barcode_amount,
             )
+        except GrocyMutationOutcomeUnknownError:
+            # Verification converts a lost response into a known success only
+            # when the barcode now resolves to the intended exact product.
+            recovered = await self._async_existing_barcode(barcode, product_name)
+            if recovered is None:
+                raise
+            self._assert_barcode_amount(recovered, barcode_amount)
             return self._response(
-                verified,
+                recovered,
                 action="created" if product_created else "mapped",
                 product_created=product_created,
                 barcode_created=True,
             )
+
+        try:
+            verified = await self._resolver.async_lookup_by_barcode(barcode)
+        except GrocyNotFoundError as err:
+            raise GrocyMutationOutcomeUnknownError from err
+        if verified.product.id != product.id:
+            raise CatalogueBarcodeConflictError(verified.product.name)
+        self._assert_same_product(verified, product_name)
+        self._assert_barcode_amount(verified, barcode_amount)
+        return self._response(
+            verified,
+            action="created" if product_created else "mapped",
+            product_created=product_created,
+            barcode_created=True,
+        )
