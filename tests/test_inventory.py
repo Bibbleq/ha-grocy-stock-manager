@@ -113,3 +113,28 @@ async def test_snapshot_groups_stock_by_product_and_location() -> None:
     assert attributes["locations"][0]["products"][1]["search_text"] == (
         "hair gel styling gel 12345670"
     )
+
+
+class FakeFamilyInventoryClient(FakeInventoryClient):
+    """Make the stocked hair gel a sub-product of an unstocked heading."""
+
+    async def async_get_products(self):
+        products = await super().async_get_products()
+        products[0] = {**products[0], "parent_product_id": "3"}
+        return products
+
+
+async def test_snapshot_marks_sub_products_with_their_parent() -> None:
+    """Only sub-products gain parent fields, so other rows stay the same size."""
+    snapshot = await GrocyInventory(FakeFamilyInventoryClient()).async_snapshot()
+    attributes = snapshot.as_attributes()
+
+    cat_litter, hair_gel = attributes["products"]
+    assert "parent_product_id" not in cat_litter
+    assert hair_gel["parent_product_id"] == 3
+    assert hair_gel["parent_product_name"] == "Empty product"
+
+    shelf_products = attributes["locations"][0]["products"]
+    assert "parent_product_id" not in shelf_products[0]
+    assert shelf_products[1]["parent_product_id"] == 3
+    assert shelf_products[1]["parent_product_name"] == "Empty product"

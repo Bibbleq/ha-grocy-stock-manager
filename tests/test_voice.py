@@ -24,6 +24,7 @@ from custom_components.grocy_stock_manager.voice import (
     VoiceAliasConflictError,
     VoiceCandidateNotAllowedError,
     normalise_product_phrase,
+    sub_products_by_parent,
 )
 
 
@@ -52,11 +53,16 @@ def _product(
     name: str,
     *,
     aliases: str | None = None,
+    parent: int | None = None,
+    no_own_stock: bool = False,
+    active: bool = True,
 ) -> dict[str, object]:
     return {
         "id": str(product_id),
         "name": name,
-        "active": "1",
+        "active": "1" if active else "0",
+        "parent_product_id": str(parent) if parent is not None else None,
+        "no_own_stock": "1" if no_own_stock else "0",
         "userfields": {"voice_aliases": aliases},
     }
 
@@ -66,6 +72,8 @@ def _lookup(
     name: str,
     *,
     stock: str = "1",
+    parent: int | None = None,
+    no_own_stock: bool = False,
 ) -> ProductLookupResult:
     location = Location(12, "Garage L1")
     amount = Decimal(stock)
@@ -80,8 +88,12 @@ def _lookup(
             stock_total=amount,
             default_location=location,
             default_consume_location_id=None,
+            parent_product_id=parent,
+            no_own_stock=no_own_stock,
         ),
-        stock_locations=(StockLocation(12, "Garage L1", amount),),
+        stock_locations=(
+            (StockLocation(12, "Garage L1", amount),) if amount > 0 else ()
+        ),
     )
 
 
@@ -318,3 +330,271 @@ async def test_confirmation_rejects_unoffered_product_without_using_token() -> N
     )
     assert confirmed["status"] == "committed"
     transactions.async_execute.assert_awaited_once()
+
+
+PARENT = 20
+PACK_OF_TWO = 21
+SINGLE = 22
+
+
+def _family_resolver(
+    *,
+    pack_stock: str,
+    single_stock: str,
+    no_own_stock: bool = True,
+    parent_stock: str = "0",
+    parent_aliases: str | None = None,
+    extra_products: tuple[dict[str, object], ...] = (),
+    extra_lookups: tuple[ProductLookupResult, ...] = (),
+    with_single: bool = True,
+) -> tuple[GrocyVoiceResolver, AsyncMock, AsyncMock]:
+    """Build a resolver over one freezer-style product family."""
+    client = AsyncMock()
+    products = [
+        _product(
+            PARENT,
+            "Chicken breasts",
+            aliases=parent_aliases,
+            no_own_stock=no_own_stock,
+        ),
+        _product(PACK_OF_TWO, "Chicken breasts (pack of 2)", parent=PARENT),
+    ]
+    lookups = {
+        PARENT: _lookup(
+            PARENT,
+            "Chicken breasts",
+            stock=parent_stock,
+            no_own_stock=no_own_stock,
+        ),
+        PACK_OF_TWO: _lookup(
+            PACK_OF_TWO,
+            "Chicken breasts (pack of 2)",
+            stock=pack_stock,
+            parent=PARENT,
+        ),
+    }
+    if with_single:
+        products.append(_product(SINGLE, "Chicken breasts (single)", parent=PARENT))
+        lookups[SINGLE] = _lookup(
+            SINGLE, "Chicken breasts (single)", stock=single_stock, parent=PARENT
+        )
+    products.extend(extra_products)
+    lookups.update({item.product.id: item for item in extra_lookups})
+    client.async_get_products.return_value = products
+
+    product_resolver = AsyncMock()
+    product_resolver.async_lookup_by_product_id.side_effect = lookups.__getitem__
+    resolver = GrocyVoiceResolver(
+        client,
+        product_resolver,
+        GrocyVoiceAliases(client),
+    )
+    return resolver, client, product_resolver
+
+
+def _candidate_ids(result) -> list[int]:
+    return [candidate.lookup.product.id for candidate in result.candidates]
+
+
+def test_sub_products_by_parent_ignores_unusable_links() -> None:
+    """Only links between two active, distinct products form a family."""
+    products = [
+        _product(1, "Chicken breasts"),
+        _product(2, "Chicken breasts (pack of 2)", parent=1),
+        _product(3, "Chicken breasts (single)", parent=1),
+        _product(4, "Retired pack", parent=1, active=False),
+        _product(5, "Self parent", parent=5),
+        _product(6, "Orphan", parent=99),
+        _product(7, "Retired heading", active=False),
+        _product(8, "Child of retired heading", parent=7),
+        {**_product(9, "Bad link"), "parent_product_id": "not-an-id"},
+    ]
+
+    assert sub_products_by_parent(products) == {1: (2, 3)}
+
+
+async def test_consume_parent_resolves_to_only_stocked_sub_product() -> None:
+    """Saying the family name consumes the one pack size that is in stock."""
+    resolver, _client, _lookups = _family_resolver(pack_stock="3", single_stock="0")
+
+    result = await resolver.async_resolve("chicken breasts", operation="consume")
+
+    assert result.status == "resolved"
+    assert _candidate_ids(result) == [PACK_OF_TWO]
+    assert result.candidates[0].match_type == "sub_product"
+    response = result.as_dict()
+    assert response["candidates"][0]["parent_product_id"] == PARENT
+    assert response["family"] == {
+        "parent_product_id": PARENT,
+        "parent_product_name": "Chicken breasts",
+        "parent_stock_total": 0.0,
+        "stock_total": 3.0,
+        "members": [
+            {
+                "product_id": PACK_OF_TWO,
+                "product_name": "Chicken breasts (pack of 2)",
+                "quantity_unit": {"id": 1, "name": "Pack", "name_plural": "Packs"},
+                "stock_total": 3.0,
+                "stock_locations": [
+                    {"location_id": 12, "location_name": "Garage L1", "amount": 3.0}
+                ],
+            },
+            {
+                "product_id": SINGLE,
+                "product_name": "Chicken breasts (single)",
+                "quantity_unit": {"id": 1, "name": "Pack", "name_plural": "Packs"},
+                "stock_total": 0.0,
+                "stock_locations": [],
+            },
+        ],
+    }
+
+
+async def test_consume_parent_with_two_stocked_sizes_asks_which() -> None:
+    """Two stocked pack sizes are offered; the heading itself never is."""
+    resolver, client, product_resolver = _family_resolver(
+        pack_stock="3", single_stock="1"
+    )
+    transactions = AsyncMock()
+    transactions.async_execute.return_value = {"outcome": "committed"}
+    manager = GrocyVoiceManager(
+        resolver,
+        product_resolver,
+        transactions,
+        GrocyVoiceAliases(client),
+        FakePendingStore(),
+    )
+
+    staged = await manager.async_process(
+        operation="consume",
+        product_phrase="chicken breasts",
+        amount=Decimal("1"),
+        request_id="voice-family-1",
+        location_id=None,
+        location_name=None,
+        source="voice",
+        candidate_limit=3,
+    )
+
+    assert staged["status"] == "ambiguous"
+    assert staged["stock_changed"] is False
+    assert [item["product_id"] for item in staged["candidates"]] == [
+        PACK_OF_TWO,
+        SINGLE,
+    ]
+    assert staged["family"]["stock_total"] == 4.0
+    transactions.async_execute.assert_not_awaited()
+
+    with pytest.raises(VoiceCandidateNotAllowedError):
+        await manager.async_confirm(
+            confirmation_token=staged["confirmation_token"],
+            product_id=PARENT,
+            learn_alias=False,
+        )
+
+    confirmed = await manager.async_confirm(
+        confirmation_token=staged["confirmation_token"],
+        product_id=SINGLE,
+        learn_alias=False,
+    )
+    assert confirmed["product_id"] == SINGLE
+    assert transactions.async_execute.await_args.args[1].product.id == SINGLE
+
+
+async def test_consume_parent_with_nothing_stocked_offers_sub_products() -> None:
+    """An empty family still names its members rather than guessing one."""
+    resolver, _client, _lookups = _family_resolver(pack_stock="0", single_stock="0")
+
+    result = await resolver.async_resolve("chicken breasts", operation="consume")
+
+    assert result.status == "ambiguous"
+    assert _candidate_ids(result) == [PACK_OF_TWO, SINGLE]
+    assert result.as_dict()["family"]["stock_total"] == 0.0
+
+
+async def test_add_to_parent_offers_sub_products_not_the_heading() -> None:
+    """Stock is never added to a parent that has own stock disabled."""
+    resolver, _client, _lookups = _family_resolver(pack_stock="3", single_stock="0")
+
+    result = await resolver.async_resolve("chicken breasts", operation="add")
+
+    assert result.status == "ambiguous"
+    assert _candidate_ids(result) == [PACK_OF_TWO, SINGLE]
+
+
+async def test_add_to_parent_with_one_sub_product_is_authoritative() -> None:
+    """A heading with a single sub-product has only one place for stock."""
+    resolver, _client, _lookups = _family_resolver(
+        pack_stock="0", single_stock="0", with_single=False
+    )
+
+    result = await resolver.async_resolve("chicken breasts", operation="add")
+
+    assert result.status == "resolved"
+    assert _candidate_ids(result) == [PACK_OF_TWO]
+
+
+async def test_parent_that_holds_own_stock_stays_a_candidate() -> None:
+    """Without "Disable own stock" the parent is a real stock holder."""
+    resolver, _client, _lookups = _family_resolver(
+        pack_stock="0",
+        single_stock="0",
+        no_own_stock=False,
+        parent_stock="2",
+        with_single=False,
+    )
+
+    consume = await resolver.async_resolve("chicken breasts", operation="consume")
+    assert consume.status == "resolved"
+    assert _candidate_ids(consume) == [PARENT]
+    assert consume.candidates[0].match_type == "canonical_exact"
+    assert consume.as_dict()["family"]["parent_stock_total"] == 2.0
+
+    add = await resolver.async_resolve("chicken breasts", operation="add")
+    assert add.status == "ambiguous"
+    assert _candidate_ids(add) == [PACK_OF_TWO, PARENT]
+
+
+async def test_alias_on_parent_resolves_through_the_family() -> None:
+    """A learned alias on the heading reaches the stocked sub-product."""
+    resolver, _client, _lookups = _family_resolver(
+        pack_stock="0", single_stock="2", parent_aliases="chicken"
+    )
+
+    result = await resolver.async_resolve("chicken", operation="consume")
+
+    assert result.status == "resolved"
+    assert _candidate_ids(result) == [SINGLE]
+    assert result.family is not None
+
+
+async def test_unrelated_exact_match_is_not_folded_into_a_family() -> None:
+    """A same-named product outside the family keeps the match ambiguous."""
+    resolver, _client, _lookups = _family_resolver(
+        pack_stock="3",
+        single_stock="0",
+        extra_products=(_product(30, "Chicken breasts (cooked)"),),
+        extra_lookups=(_lookup(30, "Chicken breasts (cooked)"),),
+    )
+
+    result = await resolver.async_resolve(
+        "chicken breasts", operation="consume", candidate_limit=5
+    )
+
+    assert result.status == "ambiguous"
+    assert result.family is None
+    assert sorted(_candidate_ids(result)) == [PARENT, PACK_OF_TWO, SINGLE, 30]
+
+
+async def test_similar_name_never_offers_a_heading_product() -> None:
+    """A fuzzy match skips a parent that cannot hold stock."""
+    resolver, _client, _lookups = _family_resolver(pack_stock="0", single_stock="0")
+
+    result = await resolver.async_resolve(
+        "frozen chicken breasts", operation="add", candidate_limit=5
+    )
+
+    assert result.status in {"needs_confirmation", "ambiguous"}
+    assert PARENT not in _candidate_ids(result)
+    assert set(_candidate_ids(result)) == {PACK_OF_TWO, SINGLE}
+    assert result.family is None

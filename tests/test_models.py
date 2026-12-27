@@ -144,3 +144,45 @@ def test_product_details_reject_non_finite_stock(value: str) -> None:
 
     with pytest.raises(GrocyInvalidResponseError):
         ProductDetails.from_payload(payload)
+
+
+def test_product_details_read_parent_link_and_own_stock_flag() -> None:
+    """Sub-products carry their parent; headings carry "Disable own stock"."""
+    plain = ProductDetails.from_payload(PRODUCT_DETAILS)
+    assert plain.parent_product_id is None
+    assert plain.no_own_stock is False
+
+    sub_product = ProductDetails.from_payload(
+        {
+            **PRODUCT_DETAILS,
+            "product": {**PRODUCT_DETAILS["product"], "parent_product_id": "9"},
+        }
+    )
+    assert sub_product.parent_product_id == 9
+
+    heading = ProductDetails.from_payload(
+        {
+            **PRODUCT_DETAILS,
+            "product": {**PRODUCT_DETAILS["product"], "no_own_stock": "1"},
+        }
+    )
+    assert heading.no_own_stock is True
+
+    response = ProductLookupResult(
+        lookup_type="product_id",
+        lookup_value=1,
+        product=sub_product,
+        stock_locations=(),
+    ).as_service_response()
+    assert response["parent_product_id"] == 9
+
+
+def test_product_details_reject_malformed_parent_link() -> None:
+    """A parent link that is not an id fails closed."""
+    payload = {
+        **PRODUCT_DETAILS,
+        "product": {**PRODUCT_DETAILS["product"], "parent_product_id": "x"},
+    }
+
+    with pytest.raises(GrocyInvalidResponseError):
+        ProductDetails.from_payload(payload)

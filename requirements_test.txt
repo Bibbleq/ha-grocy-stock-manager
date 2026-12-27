@@ -1,2 +1,7 @@
 pytest-homeassistant-custom-component==0.13.346
+# Home Assistant 2026.7.2 (pinned by the package above) does not cap these, and
+# newer releases remove habluetooth.util.recover_adapter, which the test
+# plugin patches. Keep them at the versions in its package_constraints.txt.
+habluetooth==6.26.5
+bleak==3.0.2
 ruff==0.15.22
