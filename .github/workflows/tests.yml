@@ -24,6 +24,11 @@ jobs:
           cache-dependency-path: requirements_test.txt
       - name: Install test dependencies
         run: python -m pip install -r requirements_test.txt
+      - name: Hold libraries at the versions this Home Assistant release expects
+        run: |
+          constraints="$(python -c 'import pathlib, homeassistant; print(pathlib.Path(homeassistant.__file__).with_name("package_constraints.txt"))')"
+          python -m pip install -r requirements_test.txt -c "$constraints"
+          python -m pip list | grep -i -E "^(homeassistant|habluetooth|bleak|pytest-homeassistant-custom-component) "
       - name: Lint
         run: python -m ruff check .
       - name: Test
