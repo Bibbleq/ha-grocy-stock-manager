@@ -17,6 +17,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.util import dt as dt_util
 
 from .api import (
     GrocyAmbiguousProductError,
@@ -33,6 +34,13 @@ from .catalogue import (
     CatalogueProductNotFoundError,
     CatalogueQuantityUnitNotFoundError,
 )
+from .codes import (
+    DEFAULT_HOUSE_CODE_PREFIX,
+    MAX_CODE_LENGTH,
+    ShownCode,
+    next_house_code,
+    render_qr_svg,
+)
 from .const import (
     ATTR_AGENT_ID,
     ATTR_AI_TASK_ENTITY_ID,
@@ -41,15 +49,18 @@ from .const import (
     ATTR_BARCODE_AMOUNT,
     ATTR_CANDIDATE_LIMIT,
     ATTR_CANONICAL_NAME,
+    ATTR_CODE,
     ATTR_CONFIRMATION_TOKEN,
     ATTR_DRY_RUN,
     ATTR_JOB_ID,
+    ATTR_LABEL,
     ATTR_LEARN_ALIAS,
     ATTR_LOCATION_ID,
     ATTR_LOCATION_NAME,
     ATTR_NOTE,
     ATTR_OPERATION,
     ATTR_ORIGINAL_REQUEST_ID,
+    ATTR_PREFIX,
     ATTR_PRODUCT_ALIASES,
     ATTR_PRODUCT_ID,
     ATTR_PRODUCT_ID_TO_KEEP,
@@ -59,6 +70,7 @@ from .const import (
     ATTR_QUANTITY_UNIT_ID,
     ATTR_QUANTITY_UNIT_NAME,
     ATTR_REQUEST_ID,
+    ATTR_SHOW,
     ATTR_SOURCE,
     DOMAIN,
     SERVICE_ACKNOWLEDGE_RECONCILIATION,
@@ -73,11 +85,13 @@ from .const import (
     SERVICE_LIST_PRODUCT_ALIASES,
     SERVICE_LOOKUP,
     SERVICE_MERGE_PRODUCTS,
+    SERVICE_NEW_HOUSE_CODE,
     SERVICE_OVERRIDE_PRODUCT_IDENTIFICATION,
     SERVICE_REJECT_PRODUCT_IDENTIFICATION,
     SERVICE_REMOVE_PRODUCT_ALIAS,
     SERVICE_RESEARCH_BARCODE,
     SERVICE_RESOLVE_PRODUCT_PHRASE,
+    SERVICE_SHOW_CODE,
     SERVICE_START_PRODUCT_IDENTIFICATION,
     SERVICE_UNDO_TRANSACTION,
     SERVICE_VOICE_TRANSACTION,
@@ -469,6 +483,25 @@ IDENTIFICATION_JOB_SCHEMA = vol.Schema(
         vol.Required(ATTR_JOB_ID): vol.All(
             _non_empty_string, vol.Length(max=64)
         )
+    }
+)
+
+SHOW_CODE_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_CODE): vol.All(
+            _non_empty_string, vol.Length(max=MAX_CODE_LENGTH)
+        ),
+        vol.Optional(ATTR_LABEL): vol.All(cv.string, vol.Length(max=255)),
+    }
+)
+
+NEW_HOUSE_CODE_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_PREFIX, default=DEFAULT_HOUSE_CODE_PREFIX): vol.All(
+            _non_empty_string, vol.Length(max=32)
+        ),
+        vol.Optional(ATTR_SHOW, default=True): cv.boolean,
+        vol.Optional(ATTR_LABEL): vol.All(cv.string, vol.Length(max=255)),
     }
 )
 
@@ -1723,6 +1756,84 @@ async def _async_reject_product_identification(
     return _identification_response(job, action="reject")
 
 
+async def _async_display_code(
+    entry: GrocyStockManagerConfigEntry,
+    hass: HomeAssistant,
+    code: str,
+    label: str | None,
+) -> None:
+    """Draw one code and put it on the image entity."""
+    svg = await hass.async_add_executor_job(render_qr_svg, code)
+    entry.runtime_data.code_display.show(
+        ShownCode(code=code, label=label, shown_at=dt_util.utcnow(), svg=svg)
+    )
+
+
+async def _async_show_code(
+    entry: GrocyStockManagerConfigEntry,
+    call: ServiceCall,
+) -> ServiceResponse:
+    """Show any existing code as a scannable image. Nothing is written."""
+    code = call.data[ATTR_CODE]
+    label = call.data.get(ATTR_LABEL, "").strip() or None
+    await _async_display_code(entry, call.hass, code, label)
+    return {
+        "response_version": 1,
+        "success": True,
+        "code": code,
+        "label": label,
+        "shown": True,
+    }
+
+
+async def _async_new_house_code(
+    entry: GrocyStockManagerConfigEntry,
+    call: ServiceCall,
+) -> ServiceResponse:
+    """Offer the next unused house code. Nothing is written to Grocy."""
+    prefix = call.data[ATTR_PREFIX]
+    try:
+        barcodes = await entry.runtime_data.client.async_get_product_barcodes()
+    except GrocyInvalidAuthError as err:
+        entry.async_start_reauth_if_available(call.hass)
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_auth_runtime",
+        ) from err
+    except GrocyInvalidResponseError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_response_runtime",
+        ) from err
+    except (GrocyCannotConnectError, GrocyApiError) as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="cannot_connect_runtime",
+        ) from err
+
+    # A code that was scanned but is still waiting for review is not in Grocy
+    # yet, so count the queue as well or it would be handed out twice.
+    used = [str(item.get("barcode") or "") for item in barcodes]
+    used.extend(
+        job.barcode
+        for job in entry.runtime_data.pending_identifications.unresolved_jobs()
+    )
+    allocated = next_house_code(used, prefix)
+    label = call.data.get(ATTR_LABEL, "").strip() or None
+    show = call.data[ATTR_SHOW]
+    if show:
+        await _async_display_code(entry, call.hass, allocated.code, label)
+    return {
+        "response_version": 1,
+        "success": True,
+        "code": allocated.code,
+        "number": allocated.number,
+        "prefix": allocated.prefix,
+        "label": label,
+        "shown": show,
+    }
+
+
 async def _async_merge_products(
     entry: GrocyStockManagerConfigEntry,
     call: ServiceCall,
@@ -1879,6 +1990,27 @@ def async_setup_services(
     ) -> ServiceResponse:
         return await _async_reject_product_identification(entry, call)
 
+    async def async_show_code(call: ServiceCall) -> ServiceResponse:
+        return await _async_show_code(entry, call)
+
+    async def async_new_house_code(call: ServiceCall) -> ServiceResponse:
+        return await _async_new_house_code(entry, call)
+
+    # Optional responses, so a dashboard button can call these directly.
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SHOW_CODE,
+        async_show_code,
+        schema=SHOW_CODE_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_NEW_HOUSE_CODE,
+        async_new_house_code,
+        schema=NEW_HOUSE_CODE_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_LOOKUP,
@@ -2044,3 +2176,5 @@ def async_unload_services(hass: HomeAssistant) -> None:
     hass.services.async_remove(DOMAIN, SERVICE_OVERRIDE_PRODUCT_IDENTIFICATION)
     hass.services.async_remove(DOMAIN, SERVICE_COMPLETE_PRODUCT_IDENTIFICATION)
     hass.services.async_remove(DOMAIN, SERVICE_REJECT_PRODUCT_IDENTIFICATION)
+    hass.services.async_remove(DOMAIN, SERVICE_SHOW_CODE)
+    hass.services.async_remove(DOMAIN, SERVICE_NEW_HOUSE_CODE)

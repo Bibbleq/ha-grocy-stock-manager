@@ -681,3 +681,51 @@ reject_product_identification:
       required: true
       selector:
         text:
+
+show_code:
+  name: Show a code to scan
+  description: >-
+    Draw any existing barcode text as a QR code on the Code image entity, so a
+    product with no printed barcode can be scanned off a screen. Nothing is
+    written to Grocy.
+  fields:
+    code:
+      name: Code
+      description: The exact barcode text, for example HOUSE-07.
+      required: true
+      example: HOUSE-07
+      selector:
+        text:
+    label:
+      name: Label
+      description: Optional caption stored on the image entity.
+      example: Ziplock bags (large)
+      selector:
+        text:
+
+new_house_code:
+  name: New house code
+  description: >-
+    Work out the next unused numbered house code and, by default, show it on
+    the Code image entity. Scanning it then follows the normal unknown-product
+    review. Nothing is written to Grocy; codes waiting in the review queue
+    count as used.
+  fields:
+    prefix:
+      name: Prefix
+      description: Text every house code starts with.
+      default: HOUSE-
+      example: HOUSE-
+      selector:
+        text:
+    show:
+      name: Show it
+      description: Put the new code on the Code image entity.
+      default: true
+      selector:
+        boolean:
+    label:
+      name: Label
+      description: Optional caption stored on the image entity.
+      selector:
+        text:

@@ -1,6 +1,11 @@
 {
   "title": "Grocy Stock Manager",
   "entity": {
+    "image": {
+      "code": {
+        "name": "Code"
+      }
+    },
     "sensor": {
       "inventory": {
         "name": "Inventory"

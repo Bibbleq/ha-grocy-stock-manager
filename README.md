@@ -267,6 +267,66 @@ more than three pack sizes.
 `merge_products` does not check parent links. Re-point any sub-products in
 Grocy before merging a heading product away.
 
+## On-screen codes for items without a barcode
+
+Some things have no manufacturer barcode: loose items, refills, food you
+packed yourself. They can still go through the scanner, because a barcode in
+Grocy is only text. A "house code" such as `HOUSE-07` works exactly like an
+EAN once it is stored as the product's barcode.
+
+The integration adds an image entity named **Code**
+(`image.grocy_stock_manager_code` on a default install) and two actions that
+choose what it shows. Put the entity on a dashboard with a picture-entity
+card, then point the scanner at the screen.
+
+Show a code that already exists:
+
+```yaml
+action: grocy_stock_manager.show_code
+data:
+  code: HOUSE-07
+  label: Ziplock bags (large)
+```
+
+Make a new one:
+
+```yaml
+action: grocy_stock_manager.new_house_code
+response_variable: new_code
+```
+
+`new_house_code` reads Grocy's barcodes, takes the highest numbered code in
+use and returns the next one (`HOUSE-12` after `HOUSE-11`), showing it unless
+`show: false` is passed. Scan it in add mode and it follows the normal
+unknown-product review: name it, confirm it, and the scanner reports the
+result. From then on `show_code` brings it back whenever it is needed. The
+inventory sensor lists every product's barcodes, so a dashboard can build its
+list of house-coded items from that.
+
+Details:
+
+- Neither action writes to Grocy. A new code only becomes real when it is
+  scanned and confirmed.
+- Codes waiting in the review queue count as used, so a second press before
+  the first code is confirmed does not hand out the same number twice. A code
+  that was shown but never scanned is offered again.
+- Numbers are not reused. A gap left by a deleted product stays a gap, so an
+  old printed label cannot come back as a different product.
+- Only a numeric tail of up to six digits takes part in numbering. Named
+  codes such as `HOUSE-BEANS` are left alone.
+- `prefix` selects a separate sequence, for example `FRZ-` for a freezer.
+  Avoid prefixes that the processing blueprint treats as control codes
+  (`MODE-` and the shelf prefix).
+- Both actions return a response if asked but do not require one, so a
+  dashboard button can call them directly.
+- The image is a QR code on a white background with the standard quiet zone,
+  drawn locally. `show_code` accepts any barcode text up to 128 characters,
+  including an ordinary EAN for a product whose packaging will not scan.
+- The entity shows one code at a time and starts empty after a restart.
+
+Check once that your scanner reads a QR code from your screen at the
+brightness and angle you will use before relying on it.
+
 ## Inventory sensor
 
 The integration creates an **Inventory** sensor whose state is the number of
