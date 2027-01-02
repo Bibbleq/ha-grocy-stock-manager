@@ -322,6 +322,9 @@ mode, location resolution, the write interlock, exact Grocy lookup, verified
 mutation and durable unknown-product staging. It asks a selected deterministic
 lookup script before starting the selected AI Task. A trusted exact-barcode
 catalogue result is queued ready for human confirmation without invoking AI.
+A lookup result only counts as trusted when it carries a real product name. A
+record with no name, a name starting with "Unknown", or a name that is just the
+barcode is treated as a miss, so the AI lookup still runs.
 
 The optional callback action is the household boundary. It can update helpers,
 open a tablet popup, notify a phone or drive scanner feedback using variables
@@ -337,6 +340,22 @@ responses are `parent_product_id` on `lookup` and on voice candidates, and a
 `family` key (normally `null`) on `resolve_product_phrase` and
 `voice_transaction` responses. `sub_product` is a new candidate `match_type`.
 `response_version` stays at 1 because nothing was removed or renamed.
+
+Three changes affect the review of unknown barcodes:
+
+- Confirming a **consume** never creates a product. If the confirmed name is
+  not in Grocy, `confirm_product_transaction` and
+  `confirm_product_identification` return `status: rejected` with
+  `error_code: product_not_in_grocy` and write nothing. Before 0.15 this
+  created an empty product and then failed with `insufficient_stock`.
+- `confirm_product_identification` now **returns** a refusal for a barcode
+  that already belongs to another product, a shelf that does not exist or a
+  quantity unit that does not exist, where it used to raise. Automations that
+  treated "no response" as an unknown outcome should read `status`,
+  `error_code` and `message` instead. `confirm_product_transaction` still
+  raises for these three.
+- Re-import the `process_barcode` blueprint to pick up the stricter test for a
+  trusted catalogue result (see "Scanner blueprints").
 
 ## Upgrading to 0.14
 
@@ -440,7 +459,11 @@ response_variable: grocy_catalogue
 ```
 
 If the name exactly matches one existing product, the barcode is mapped to it;
-otherwise a new product is created. A retry first checks the barcode, so a lost
+otherwise a new product is created. The exception is a captured consume: taking
+out something Grocy has never held cannot succeed, so
+`confirm_product_transaction` maps the barcode to an existing product or
+returns `error_code: product_not_in_grocy` without writing anything. A retry
+first checks the barcode, so a lost
 response cannot silently create a duplicate. If the barcode already belongs to
 a differently named product, the action fails closed. The older
 `confirm_product` action never changes stock; the atomic variant performs the
@@ -505,6 +528,23 @@ evidence without changing stock twice. On restart, interrupted confirmations
 are recovered from the journal; an uncertain result stays visible as `failed`
 and requires reconciliation. `reject_product_identification` records an
 explicit rejection without a stock write.
+
+A confirmation that Grocy cannot accept is returned, not raised, and the job
+goes back to the queue with the reason stored on it:
+
+| `error_code` | Meaning |
+| --- | --- |
+| `product_not_in_grocy` | The job is a consume and the name is not an existing product. Map it to an existing product or reject it |
+| `barcode_conflict` | The barcode already belongs to another product; the message names it |
+| `catalogue_location_not_found` | The captured shelf is not an exact Grocy location |
+| `quantity_unit_not_found` | The quantity unit is not an exact Grocy unit |
+| `insufficient_stock`, `location_not_found`, `location_ambiguous`, `request_id_conflict` | The stock step was refused, as before |
+
+Each has `status: rejected`, `stock_changed: false` and
+`requires_reconciliation: false`. For the first four nothing was written to
+Grocy. For the stock-step codes the product or barcode may already have been
+created or mapped; the `catalogue` key says what was done. Treat only a raised
+error or `status: failed` as an outcome that needs checking.
 
 `confirm_product_transaction` and `complete_product_identification` remain for
 backwards compatibility, but new queue consumers should use the single action

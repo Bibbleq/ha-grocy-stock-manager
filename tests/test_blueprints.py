@@ -1,7 +1,10 @@
 """Structural tests for the published Home Assistant blueprints."""
 
 from pathlib import Path
+from typing import Any
 
+import jinja2
+import pytest
 import yaml
 
 REPOSITORY_ROOT = Path(__file__).parents[1]
@@ -84,3 +87,69 @@ def test_processing_blueprint_stringifies_native_numeric_eans() -> None:
 
     assert "(scanned_code | string).startswith" in raw
     assert "scanned_code.startswith" not in raw
+
+
+def _find_variables(node: Any, key: str) -> dict[str, str] | None:
+    """Return the first variables block that defines the given variable."""
+    if isinstance(node, dict):
+        variables = node.get("variables")
+        if isinstance(variables, dict) and key in variables:
+            return variables
+        children = list(node.values())
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        found = _find_variables(child, key)
+        if found is not None:
+            return found
+    return None
+
+
+def _candidate_found(scanned_code: str, **context: Any) -> bool:
+    """Render the blueprint's own templates the way the script would."""
+    blueprint = _load("blueprints/script/grocy_stock_manager/process_barcode.yaml")
+    variables = _find_variables(blueprint["sequence"], "candidate_found")
+    assert variables is not None
+    environment = jinja2.Environment(autoescape=False)
+    values: dict[str, Any] = {"scanned_code": scanned_code, **context}
+    for name in ("candidate_raw_name", "candidate_found"):
+        values[name] = environment.from_string(variables[name]).render(values).strip()
+    assert values["candidate_found"] in {"True", "False"}
+    return values["candidate_found"] == "True"
+
+
+@pytest.mark.parametrize(
+    ("external", "expected"),
+    [
+        ({"found": True, "name": "Baked beans", "brand": "Acme"}, True),
+        ({"found": True, "name": "Pack of 35704867 beans"}, False),
+        ({"found": True, "name": "Unknown item (35704867)"}, False),
+        ({"found": True, "name": "Unknown"}, False),
+        ({"found": True, "name": "unknown product"}, False),
+        ({"found": True, "name": ""}, False),
+        ({"found": True, "name": None}, False),
+        ({"found": True, "name": "", "brand": "Acme"}, False),
+        ({"found": True}, False),
+        ({"found": False, "name": "Baked beans"}, False),
+        ("lookup failed", False),
+    ],
+)
+def test_processing_blueprint_requires_a_real_name_for_a_catalogue_match(
+    external: Any, expected: bool
+) -> None:
+    """A catalogue record with no usable name must fall through to the AI lookup."""
+    assert _candidate_found("35704867", external=external) is expected
+
+
+def test_processing_blueprint_treats_a_missing_lookup_response_as_a_miss() -> None:
+    assert _candidate_found("35704867") is False
+
+
+def test_processing_blueprint_keeps_short_codes_out_of_the_name_check() -> None:
+    """A short code that happens to appear in a real name is not a placeholder."""
+    assert (
+        _candidate_found("12", external={"found": True, "name": "Pack of 12 screws"})
+        is True
+    )

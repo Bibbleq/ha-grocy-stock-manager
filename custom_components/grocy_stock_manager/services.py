@@ -30,6 +30,7 @@ from .api import (
 from .catalogue import (
     CatalogueBarcodeConflictError,
     CatalogueLocationNotFoundError,
+    CatalogueProductNotFoundError,
     CatalogueQuantityUnitNotFoundError,
 )
 from .const import (
@@ -832,11 +833,79 @@ def _transaction_rejection(
     }
 
 
+def _catalogue_rejection(
+    error: (
+        CatalogueProductNotFoundError
+        | CatalogueBarcodeConflictError
+        | CatalogueLocationNotFoundError
+        | CatalogueQuantityUnitNotFoundError
+    ),
+    *,
+    operation: str,
+    request_id: str,
+    source: str,
+) -> ServiceResponse:
+    """Return a stable refusal for a confirmation that wrote nothing."""
+    if isinstance(error, CatalogueProductNotFoundError):
+        code = "product_not_in_grocy"
+        message = (
+            f"{error.product_name} is not in Grocy, so there is no stock to "
+            "take out. Choose the existing product this barcode belongs to, "
+            "or reject the scan."
+        )
+    elif isinstance(error, CatalogueBarcodeConflictError):
+        code = "barcode_conflict"
+        existing = error.existing_product_name
+        if existing and error.amount_mismatch:
+            message = (
+                f"That barcode is already in Grocy for {existing} with a "
+                "different pack quantity."
+            )
+        elif existing:
+            message = f"That barcode already belongs to {existing} in Grocy."
+        else:
+            message = "That barcode already belongs to a different Grocy product."
+    elif isinstance(error, CatalogueLocationNotFoundError):
+        code = "catalogue_location_not_found"
+        message = (
+            f"Grocy location {error.requested} was not found exactly. "
+            f"Available locations: {', '.join(error.available_names) or 'none'}."
+        )
+    else:
+        code = "quantity_unit_not_found"
+        message = (
+            f"Grocy quantity unit {error.requested} was not found exactly. "
+            "Available quantity units: "
+            f"{', '.join(error.available_names) or 'none'}."
+        )
+    return {
+        "response_version": 1,
+        "success": False,
+        "status": "rejected",
+        "outcome": "rejected",
+        "stock_changed": False,
+        "operation": operation,
+        "request_id": request_id,
+        "source": source,
+        "error_code": code,
+        "message": f"{message} Nothing was changed.",
+        "requires_reconciliation": False,
+        "catalogue": None,
+    }
+
+
 async def _async_confirm_product_transaction(
     entry: GrocyStockManagerConfigEntry,
     call: ServiceCall,
+    *,
+    structured_refusals: bool = False,
 ) -> ServiceResponse:
-    """Confirm catalogue identity and execute the originally captured intent."""
+    """Confirm catalogue identity and execute the originally captured intent.
+
+    A take-out never creates a product: a name Grocy does not know is refused
+    before any catalogue write. With structured_refusals the other expected
+    catalogue refusals are returned as responses too, instead of raised.
+    """
     catalogue: dict[str, Any] | None = None
     try:
         catalogue = await entry.runtime_data.catalogue.async_confirm_product(
@@ -847,6 +916,7 @@ async def _async_confirm_product_transaction(
             quantity_unit_id=call.data.get(ATTR_QUANTITY_UNIT_ID),
             quantity_unit_name=call.data.get(ATTR_QUANTITY_UNIT_NAME),
             barcode_amount=call.data.get(ATTR_BARCODE_AMOUNT),
+            allow_create=call.data[ATTR_OPERATION] != "consume",
         )
         lookup = await entry.runtime_data.resolver.async_lookup_by_barcode(
             call.data[ATTR_BARCODE]
@@ -886,24 +956,39 @@ async def _async_confirm_product_transaction(
             source=call.data[ATTR_SOURCE],
             catalogue=catalogue,
         )
-    except CatalogueBarcodeConflictError as err:
+    except CatalogueProductNotFoundError as err:
+        return _catalogue_rejection(
+            err,
+            operation=call.data[ATTR_OPERATION],
+            request_id=call.data[ATTR_REQUEST_ID],
+            source=call.data[ATTR_SOURCE],
+        )
+    except (
+        CatalogueBarcodeConflictError,
+        CatalogueLocationNotFoundError,
+        CatalogueQuantityUnitNotFoundError,
+    ) as err:
+        # A conflict found while verifying a write is not a clean refusal:
+        # keep raising it so the caller does not report "nothing was changed".
+        if structured_refusals and not getattr(err, "after_write", False):
+            return _catalogue_rejection(
+                err,
+                operation=call.data[ATTR_OPERATION],
+                request_id=call.data[ATTR_REQUEST_ID],
+                source=call.data[ATTR_SOURCE],
+            )
+        if isinstance(err, CatalogueBarcodeConflictError):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="barcode_conflict",
+            ) from err
         raise ServiceValidationError(
             translation_domain=DOMAIN,
-            translation_key="barcode_conflict",
-        ) from err
-    except CatalogueLocationNotFoundError as err:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key="catalogue_location_not_found",
-            translation_placeholders={
-                "requested": err.requested,
-                "available": ", ".join(err.available_names) or "none",
-            },
-        ) from err
-    except CatalogueQuantityUnitNotFoundError as err:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key="quantity_unit_not_found",
+            translation_key=(
+                "catalogue_location_not_found"
+                if isinstance(err, CatalogueLocationNotFoundError)
+                else "quantity_unit_not_found"
+            ),
             translation_placeholders={
                 "requested": err.requested,
                 "available": ", ".join(err.available_names) or "none",
@@ -1528,7 +1613,7 @@ async def _async_confirm_product_identification(
     )
     try:
         confirmation = await _async_confirm_product_transaction(
-            entry, confirmation_call
+            entry, confirmation_call, structured_refusals=True
         )
     except Exception:
         await manager.async_return_for_review(

@@ -8,8 +8,14 @@ import pytest
 import voluptuous as vol
 from homeassistant.const import CONF_API_KEY, CONF_URL, CONF_VERIFY_SSL
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.grocy_stock_manager.catalogue import (
+    CatalogueBarcodeConflictError,
+    CatalogueLocationNotFoundError,
+    CatalogueProductNotFoundError,
+)
 from custom_components.grocy_stock_manager.const import (
     ATTR_AGENT_ID,
     ATTR_AI_TASK_ENTITY_ID,
@@ -533,3 +539,180 @@ async def test_undo_rejects_non_stock_transactions() -> None:
     assert response["success"] is False
     assert response["error_code"] == "transaction_not_undoable"
     transactions.async_execute.assert_not_awaited()
+
+
+def _confirmation_entry(catalogue_error: Exception) -> tuple[SimpleNamespace, Mock]:
+    """Build an entry whose catalogue refuses, plus its transaction manager."""
+    catalogue = AsyncMock()
+    catalogue.async_confirm_product.side_effect = catalogue_error
+    transactions = AsyncMock()
+    entry = SimpleNamespace(
+        runtime_data=SimpleNamespace(
+            catalogue=catalogue,
+            resolver=AsyncMock(),
+            transactions=transactions,
+            coordinator=AsyncMock(),
+        )
+    )
+    return entry, transactions
+
+
+def _confirmation_call(operation: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        hass=SimpleNamespace(async_create_task=lambda coroutine: coroutine.close()),
+        data={
+            ATTR_BARCODE: "4043790",
+            ATTR_PRODUCT_NAME: "Mystery item",
+            ATTR_OPERATION: operation,
+            ATTR_AMOUNT: Decimal("1"),
+            ATTR_LOCATION_ID: 12,
+            ATTR_REQUEST_ID: "scan-unknown-1",
+            ATTR_SOURCE: "garage_scanner",
+        },
+    )
+
+
+async def test_take_out_of_an_unknown_product_is_refused_before_any_write() -> None:
+    """Consuming something Grocy does not know must not create an empty product."""
+    entry, transactions = _confirmation_entry(
+        CatalogueProductNotFoundError("Mystery item")
+    )
+
+    response = await _async_confirm_product_transaction(
+        entry, _confirmation_call("consume")
+    )
+
+    assert response["success"] is False
+    assert response["status"] == "rejected"
+    assert response["error_code"] == "product_not_in_grocy"
+    assert response["stock_changed"] is False
+    assert response["requires_reconciliation"] is False
+    assert response["catalogue"] is None
+    assert "Mystery item" in response["message"]
+    confirm = entry.runtime_data.catalogue.async_confirm_product
+    assert confirm.await_args.kwargs["allow_create"] is False
+    transactions.async_execute.assert_not_awaited()
+
+
+async def test_put_away_of_an_unknown_product_may_still_create_it() -> None:
+    """Only take-outs are barred from creating a product."""
+    entry, _transactions = _confirmation_entry(
+        CatalogueLocationNotFoundError("R4", ("Garage Left 1",))
+    )
+
+    with pytest.raises(ServiceValidationError):
+        await _async_confirm_product_transaction(entry, _confirmation_call("add"))
+
+    confirm = entry.runtime_data.catalogue.async_confirm_product
+    assert confirm.await_args.kwargs["allow_create"] is True
+
+
+async def test_direct_confirmation_still_raises_a_barcode_conflict() -> None:
+    """The older single action keeps its documented validation error."""
+    entry, transactions = _confirmation_entry(
+        CatalogueBarcodeConflictError("Baked beans")
+    )
+
+    with pytest.raises(ServiceValidationError) as raised:
+        await _async_confirm_product_transaction(entry, _confirmation_call("add"))
+
+    assert raised.value.translation_key == "barcode_conflict"
+    transactions.async_execute.assert_not_awaited()
+
+
+def _queued_job() -> SimpleNamespace:
+    return SimpleNamespace(
+        job_id="job-1",
+        status="ready",
+        barcode="4043790",
+        operation="add",
+        amount=Decimal("1"),
+        request_id="garage:scanner:7:identify",
+        confirmation_request_id="garage:scanner:7:confirm",
+        source="garage_scanner",
+        location_id=None,
+        location_name="Garage Left 3",
+        quantity_unit_id=None,
+        quantity_unit_name="Pack",
+        confirmed_product_name="Mystery item",
+        confirmed_barcode_amount=Decimal("1"),
+        as_public_dict=lambda: {"job_id": "job-1", "status": "ready"},
+    )
+
+
+def _queued_entry(
+    catalogue_error: Exception,
+) -> tuple[SimpleNamespace, SimpleNamespace]:
+    entry, _transactions = _confirmation_entry(catalogue_error)
+    job = _queued_job()
+    manager = SimpleNamespace(
+        get=Mock(return_value=job),
+        async_recover_job=AsyncMock(return_value=None),
+        async_begin_confirmation=AsyncMock(return_value=job),
+        async_return_for_review=AsyncMock(return_value=job),
+        async_mark_failed=AsyncMock(return_value=job),
+        queue_summary=Mock(return_value={"pending_count": 1}),
+    )
+    entry.runtime_data.identification = manager
+    return entry, manager
+
+
+def _queued_call() -> SimpleNamespace:
+    return SimpleNamespace(
+        hass=SimpleNamespace(async_create_task=lambda coroutine: coroutine.close()),
+        data={
+            "job_id": "job-1",
+            ATTR_PRODUCT_NAME: "Mystery item",
+            ATTR_PRODUCT_ALIASES: (),
+        },
+    )
+
+
+async def test_queued_confirmation_returns_a_refusal_with_its_reason() -> None:
+    """A clean catalogue refusal is an answer, not an unverified outcome."""
+    entry, manager = _queued_entry(CatalogueBarcodeConflictError("Baked beans"))
+
+    response = await _async_confirm_product_identification(entry, _queued_call())
+
+    assert response["success"] is False
+    assert response["status"] == "rejected"
+    assert response["error_code"] == "barcode_conflict"
+    assert response["stock_changed"] is False
+    assert response["requires_reconciliation"] is False
+    assert "Baked beans" in response["message"]
+    assert response["job"] == {"job_id": "job-1", "status": "ready"}
+    manager.async_return_for_review.assert_awaited_once()
+    returned = manager.async_return_for_review.await_args.kwargs
+    assert returned["error_code"] == "barcode_conflict"
+    assert "Baked beans" in returned["message"]
+    manager.async_mark_failed.assert_not_awaited()
+
+
+async def test_queued_confirmation_reports_a_missing_shelf_by_name() -> None:
+    """The refusal names the shelf that was asked for and the ones that exist."""
+    entry, manager = _queued_entry(
+        CatalogueLocationNotFoundError("Garage Left 3", ("Garage Left 1",))
+    )
+
+    response = await _async_confirm_product_identification(entry, _queued_call())
+
+    assert response["status"] == "rejected"
+    assert response["error_code"] == "catalogue_location_not_found"
+    assert "Garage Left 3" in response["message"]
+    assert "Garage Left 1" in response["message"]
+    manager.async_return_for_review.assert_awaited_once()
+
+
+async def test_queued_confirmation_still_raises_a_conflict_found_after_a_write() -> (
+    None
+):
+    """A conflict seen while verifying a write is never reported as harmless."""
+    error = CatalogueBarcodeConflictError("Baked beans")
+    error.after_write = True
+    entry, manager = _queued_entry(error)
+
+    with pytest.raises(ServiceValidationError):
+        await _async_confirm_product_identification(entry, _queued_call())
+
+    returned = manager.async_return_for_review.await_args.kwargs
+    assert returned["error_code"] == "confirmation_error_before_verified_commit"
