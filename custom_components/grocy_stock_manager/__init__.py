@@ -18,6 +18,7 @@ from .api import (
     GrocyInvalidAuthError,
 )
 from .catalogue import GrocyCatalogueManager
+from .codes import CodeDisplay
 from .const import CONF_TAVILY_API_KEY
 from .coordinator import GrocyInventoryCoordinator
 from .identification import (
@@ -57,12 +58,13 @@ class GrocyStockManagerRuntimeData:
     identification: ProductIdentificationManager
     researcher: BarcodeResearcher
     coordinator: GrocyInventoryCoordinator
+    code_display: CodeDisplay
     system_info: dict[str, Any]
 
 
 type GrocyStockManagerConfigEntry = ConfigEntry[GrocyStockManagerRuntimeData]
 
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.IMAGE, Platform.SENSOR]
 
 
 async def async_setup_entry(
@@ -141,6 +143,7 @@ async def async_setup_entry(
         pending_identifications=pending_identifications,
         identification=identification,
         researcher=researcher,
+        code_display=CodeDisplay(),
         system_info=dict(system_info),
     )
     entry.runtime_data = runtime_data

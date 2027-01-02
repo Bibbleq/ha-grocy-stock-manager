@@ -7,7 +7,7 @@
   "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/Bibbleq/ha-grocy-stock-manager/issues",
-  "requirements": [],
+  "requirements": ["segno==1.6.6"],
   "single_config_entry": true,
   "version": "0.15.0"
 }
